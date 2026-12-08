@@ -1,8 +1,14 @@
+import logging
+import math
+import os
 import httpx
 import xml.etree.ElementTree as ET
 from datetime import datetime
-from typing import List, Optional, Dict, Any
+from typing import List, Optional, Dict, Any, Tuple
 from app.schemas import Method, Direction
+
+logger = logging.getLogger(__name__)
+
 
 class COSECAdapter:
     """
@@ -14,13 +20,36 @@ class COSECAdapter:
     - Event Retrieval (/device.cgi/events)
     """
 
-    def __init__(self, base_url: str, username: str = "admin", password: str = "password123", timeout_seconds: float = 4.0):
+    def __init__(
+        self,
+        base_url: str,
+        username: Optional[str] = None,
+        password: Optional[str] = None,
+        timeout_seconds: float = 4.0,
+    ):
+        if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float)) or not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
+            raise ValueError("timeout_seconds must be a positive finite number.")
         self.base_url = base_url.rstrip('/')
-        self.auth = (username, password)
-        self.timeout = httpx.Timeout(timeout_seconds)
+        resolved_user = username.strip() if isinstance(username, str) and username.strip() else os.getenv("COSEC_USERNAME", "").strip()
+        resolved_pass = password.strip() if isinstance(password, str) and password.strip() else os.getenv("COSEC_PASSWORD", "").strip()
+        self.has_credentials = bool(resolved_user and resolved_pass)
+        self.auth: Optional[Tuple[str, str]] = (resolved_user, resolved_pass) if self.has_credentials else None
+        self.timeout = httpx.Timeout(float(timeout_seconds))
+
+    def __repr__(self) -> str:
+        return f"COSECAdapter(base_url={self.base_url!r}, credentials_configured={self.has_credentials})"
+
+    def _require_auth(self) -> Optional[Tuple[str, str]]:
+        if not self.has_credentials or self.auth is None:
+            logger.warning("COSEC credentials not configured; aborting device request")
+            return None
+        return self.auth
 
     async def check_device(self) -> bool:
         """Verify device reachability via official check-enrollment or basic command."""
+        auth = self._require_auth()
+        if auth is None:
+            return False
         urls = [
             f"{self.base_url}/device.cgi/check-enrollment",
             f"{self.base_url}/device.cgi/command?action=getusercount",
@@ -28,7 +57,7 @@ class COSECAdapter:
         ]
         for url in urls:
             try:
-                async with httpx.AsyncClient(auth=self.auth, timeout=self.timeout) as client:
+                async with httpx.AsyncClient(auth=auth, timeout=self.timeout) as client:
                     resp = await client.get(url)
                     if resp.status_code == 200:
                         return True
@@ -38,10 +67,13 @@ class COSECAdapter:
 
     async def get_device_config(self) -> Dict[str, Any]:
         """Fetch device basic configuration parameters."""
+        auth = self._require_auth()
+        if auth is None:
+            return {}
         url = f"{self.base_url}/device.cgi/device-basic-config"
         params = {"action": "get"}
         try:
-            async with httpx.AsyncClient(auth=self.auth, timeout=self.timeout) as client:
+            async with httpx.AsyncClient(auth=auth, timeout=self.timeout) as client:
                 resp = await client.get(url, params=params)
                 if resp.status_code == 200:
                     text = resp.text.strip()
@@ -52,7 +84,7 @@ class COSECAdapter:
                             config[k] = v
                     return config
         except Exception as e:
-            print(f"[COSEC_ERROR] Failed to fetch device config: {e}")
+            logger.warning("Failed to fetch COSEC device config (%s)", type(e).__name__)
         return {}
 
     async def push_user(
@@ -67,6 +99,9 @@ class COSECAdapter:
         Create or update user on COSEC device.
         URL: http://<ip>/device.cgi/users?action=set&user-id=<uid>&ref-user-id=<ref>&name=<name>&user-active=1&card1=<card1>&enable-fr=<1|0>
         """
+        auth = self._require_auth()
+        if auth is None:
+            return False
         url = f"{self.base_url}/device.cgi/users"
         params = {
             "action": "set",
@@ -80,11 +115,11 @@ class COSECAdapter:
             params["card1"] = card1
 
         try:
-            async with httpx.AsyncClient(auth=self.auth, timeout=self.timeout) as client:
+            async with httpx.AsyncClient(auth=auth, timeout=self.timeout) as client:
                 resp = await client.get(url, params=params)
                 return resp.status_code == 200 and ("Response-Code=0" in resp.text or resp.text == "" or "success" in resp.text.lower())
         except Exception as e:
-            print(f"[COSEC_ERROR] Failed to push user {user_id}: {e}")
+            logger.warning("Failed to push user %s (%s)", user_id, type(e).__name__)
             return False
 
     async def push_credential(
@@ -99,10 +134,13 @@ class COSECAdapter:
         RFID Card: GET /device.cgi/credential?action=set&type=2&user-id=<uid>&card1=<card1>
         Face Image: POST /device.cgi/credential?action=set&type=6&user-id=<uid> (with binary JPEG payload)
         """
+        auth = self._require_auth()
+        if auth is None:
+            return False
         url = f"{self.base_url}/device.cgi/credential"
 
         try:
-            async with httpx.AsyncClient(auth=self.auth, timeout=self.timeout) as client:
+            async with httpx.AsyncClient(auth=auth, timeout=self.timeout) as client:
                 if cred_type.upper() == "RFID" and card_number:
                     params = {
                         "action": "set",
@@ -125,31 +163,37 @@ class COSECAdapter:
                     return resp.status_code == 200 and ("Response-Code=0" in resp.text or "success" in resp.text.lower())
 
         except Exception as e:
-            print(f"[COSEC_ERROR] Failed to push credential for user {user_id}: {e}")
+            logger.warning("Failed to push credential for user %s (%s)", user_id, type(e).__name__)
         return False
 
     async def delete_user(self, user_id: str) -> bool:
         """Delete user and all associated credentials from device."""
+        auth = self._require_auth()
+        if auth is None:
+            return False
         url = f"{self.base_url}/device.cgi/users"
         params = {"action": "delete", "user-id": user_id}
         try:
-            async with httpx.AsyncClient(auth=self.auth, timeout=self.timeout) as client:
+            async with httpx.AsyncClient(auth=auth, timeout=self.timeout) as client:
                 resp = await client.get(url, params=params)
                 return resp.status_code == 200
         except Exception as e:
-            print(f"[COSEC_ERROR] Failed to delete user {user_id}: {e}")
+            logger.warning("Failed to delete user %s (%s)", user_id, type(e).__name__)
             return False
 
     async def delete_credentials(self, user_id: str, cred_type: int = 0) -> bool:
         """Delete user credentials (0 = All)."""
+        auth = self._require_auth()
+        if auth is None:
+            return False
         url = f"{self.base_url}/device.cgi/credential"
         params = {"action": "delete", "user-id": user_id, "type": str(cred_type)}
         try:
-            async with httpx.AsyncClient(auth=self.auth, timeout=self.timeout) as client:
+            async with httpx.AsyncClient(auth=auth, timeout=self.timeout) as client:
                 resp = await client.get(url, params=params)
                 return resp.status_code == 200
         except Exception as e:
-            print(f"[COSEC_ERROR] Failed to delete credentials for {user_id}: {e}")
+            logger.warning("Failed to delete credentials for %s (%s)", user_id, type(e).__name__)
             return False
 
     async def open_door(self, door_id: str = "1", extra_info1: str = "HIAS") -> bool:
@@ -158,11 +202,14 @@ class COSECAdapter:
         Official syntax: /device.cgi/command?action=opendoor&extra-info1=HIAS
         Fallback syntax: /device.cgi/commands?action=set&cmd=open-door&doorid=1
         """
+        auth = self._require_auth()
+        if auth is None:
+            return False
         official_url = f"{self.base_url}/device.cgi/command"
         legacy_url = f"{self.base_url}/device.cgi/commands"
-        
+
         try:
-            async with httpx.AsyncClient(auth=self.auth, timeout=self.timeout) as client:
+            async with httpx.AsyncClient(auth=auth, timeout=self.timeout) as client:
                 # Try official Matrix command first
                 resp = await client.get(official_url, params={"action": "opendoor", "extra-info1": extra_info1})
                 if resp.status_code == 200:
@@ -171,13 +218,16 @@ class COSECAdapter:
                 resp_legacy = await client.get(legacy_url, params={"action": "set", "cmd": "open-door", "doorid": door_id})
                 return resp_legacy.status_code == 200
         except Exception as e:
-            print(f"[COSEC_ERROR] Failed to trigger door: {e}")
+            logger.warning("Failed to trigger COSEC door (%s)", type(e).__name__)
             return False
 
     async def fetch_events(self, last_index: int = 0, roll_over_count: int = 0) -> List[Dict]:
         """
         Polls COSEC device for events using official Matrix getevent API or legacy get API.
         """
+        auth = self._require_auth()
+        if auth is None:
+            return []
         # Try official Matrix getevent syntax first
         url_official = f"{self.base_url}/device.cgi/events"
         params_official = {
@@ -187,22 +237,22 @@ class COSECAdapter:
             "no-of-events": "20",
             "format": "xml"
         }
-        
+
         try:
-            async with httpx.AsyncClient(auth=self.auth, timeout=self.timeout) as client:
+            async with httpx.AsyncClient(auth=auth, timeout=self.timeout) as client:
                 resp = await client.get(url_official, params=params_official)
                 if resp.status_code == 200 and resp.text.strip():
                     parsed = self._parse_events(resp.text)
                     if parsed:
                         return parsed
-                
+
                 # Fallback to legacy syntax
                 params_legacy = {"action": "get", "index": last_index}
                 resp_legacy = await client.get(url_official, params=params_legacy)
                 if resp_legacy.status_code == 200:
                     return self._parse_events(resp_legacy.text)
         except Exception as e:
-            print(f"[COSEC_ERROR] Failed to fetch events: {e}")
+            logger.warning("Failed to fetch COSEC events (%s)", type(e).__name__)
             return []
         return []
 
@@ -287,7 +337,7 @@ class COSECAdapter:
                         "direction": Direction.IN
                     })
         except Exception as e:
-            print(f"[COSEC_PARSER_ERROR] Failed parsing events: {e}")
+            logger.warning("Failed parsing COSEC events (%s)", type(e).__name__)
         return events
 
     def _decode_detail3(self, val: int) -> tuple[Method, Direction]:

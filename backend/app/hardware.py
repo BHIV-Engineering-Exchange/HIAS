@@ -42,10 +42,11 @@ def open_gate(trace_id: str, user_id: str, device_id: str = "local") -> None:
     Trigger gate relay to open.
     Can trigger local GPIO or remote COSEC device.
     """
-    print(f"[RELAY_TRIGGERED] trace_id={trace_id} | user_id={user_id} | device={device_id}")
+    safe_device = device_id if isinstance(device_id, str) and device_id.strip() else "local"
+    print(f"[RELAY_TRIGGERED] trace_id={trace_id} | user_id={user_id} | device={safe_device}")
     log_relay(trace_id, user_id)
 
-    if "cosec" in device_id.lower():
+    if "cosec" in safe_device.lower():
         # Trigger remote COSEC door
         from app.background import COSEC_CONFIG
         from app.adapters.cosec import COSECAdapter
@@ -56,8 +57,13 @@ def open_gate(trace_id: str, user_id: str, device_id: str = "local") -> None:
         def _remote_trigger():
             loop = asyncio.new_event_loop()
             asyncio.set_event_loop(loop)
-            loop.run_until_complete(adapter.open_door())
-        
+            try:
+                loop.run_until_complete(adapter.open_door())
+            except Exception as exc:
+                print(f"[HARDWARE_ERROR] Remote COSEC door failure: {exc}")
+            finally:
+                loop.close()
+
         threading.Thread(target=_remote_trigger, daemon=True).start()
     else:
         # Default to local GPIO

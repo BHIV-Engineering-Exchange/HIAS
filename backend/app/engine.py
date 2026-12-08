@@ -1,9 +1,12 @@
 # Deterministic Decision Engine — NO probabilistic/AI logic allowed
+import re
 import time
 import uuid
 from sqlalchemy.orm import Session
 from .models import User, Credential, Gate, GateSyncStatus
 from .schemas import Decision, Reason
+
+_HHMM_PATTERN = re.compile(r"^[0-9]{2}:[0-9]{2}\Z")
 
 DEFAULT_USERS = {
     "S001": ("Soham Kotkar", 1001, "3280168263", "Resident"),
@@ -106,19 +109,25 @@ def seed_db(db: Session):
         db.commit()
 
 
+def _parse_time_to_minutes(time_str: str) -> int:
+    """Strictly parses 24-hour 'HH:MM' into minutes since midnight."""
+    if not isinstance(time_str, str) or not _HHMM_PATTERN.fullmatch(time_str):
+        raise ValueError(f"Invalid HH:MM time format: {time_str!r}")
+    hour, minute = map(int, time_str.split(":"))
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        raise ValueError(f"Time out of range: {time_str!r}")
+    return hour * 60 + minute
+
+
 def is_within_time_window(start_str: str = "07:00", end_str: str = "21:00") -> bool:
     """
     Check if current time falls within the allowed access window (HH:MM format).
     Converts to minutes-since-midnight for correct arithmetic comparison.
     """
-    def to_minutes(t: str) -> int:
-        h, m = map(int, t.split(":"))
-        return h * 60 + m
-
     now_str = time.strftime("%H:%M")
-    now = to_minutes(now_str)
-    start = to_minutes(start_str)
-    end = to_minutes(end_str)
+    now = _parse_time_to_minutes(now_str)
+    start = _parse_time_to_minutes(start_str)
+    end = _parse_time_to_minutes(end_str)
 
     if start <= end:
         # Normal window (e.g., 07:00 – 21:00)
@@ -142,35 +151,45 @@ def evaluate(db: Session, identifier: str, settings: dict = None) -> tuple[Decis
             "access_window_start": "07:00",
             "access_window_end": "21:00",
         }
+    elif not isinstance(settings, dict):
+        return Decision.DENY, Reason.TIME_BLOCK, "Unknown User"
 
-    # 1. Direct User ID lookup
-    db_user = db.query(User).filter(User.user_id == identifier).first()
+    clean_identifier = identifier.strip() if isinstance(identifier, str) else ""
+    db_user = None
+    if clean_identifier:
+        # 1. Direct User ID lookup
+        db_user = db.query(User).filter(User.user_id == clean_identifier).first()
 
-    # 2. Credential Card Number lookup
-    if not db_user:
-        cred = db.query(Credential).filter(Credential.card_number == identifier).first()
-        if cred and cred.user:
-            db_user = cred.user
+        # 2. Credential Card Number lookup
+        if not db_user:
+            cred = db.query(Credential).filter(Credential.card_number == clean_identifier).first()
+            if cred and cred.user:
+                db_user = cred.user
 
-    # 3. Numeric Hardware Ref ID lookup
-    if not db_user and identifier.isdigit():
-        db_user = db.query(User).filter(User.ref_user_id == int(identifier)).first()
+        # 3. Numeric Hardware Ref ID lookup
+        if not db_user and clean_identifier.isdigit():
+            db_user = db.query(User).filter(User.ref_user_id == int(clean_identifier)).first()
 
     # Safe name resolution
-    name = db_user.name if db_user else "Unknown User"
+    name = db_user.name if db_user and getattr(db_user, "name", None) else "Unknown User"
 
     # Rule 0: Emergency Bypass — allow all, even unknown users
-    if settings.get("emergency_mode", False):
+    if bool(settings.get("emergency_mode", False)):
         return Decision.ALLOW, Reason.VALID, f"[EMERGENCY] {name}"
 
     # Rule 1: User Identity
-    if not db_user or not getattr(db_user, "active", True):
+    if not clean_identifier or not db_user or not getattr(db_user, "active", True):
         return Decision.DENY, Reason.UNKNOWN, name
 
-    # Rule 2: Time Window
-    start = settings.get("access_window_start", "07:00")
-    end = settings.get("access_window_end", "21:00")
-    if not is_within_time_window(start, end):
+    # Rule 2: Time Window — fail closed on missing or invalid settings values
+    start = settings.get("access_window_start")
+    end = settings.get("access_window_end")
+    try:
+        within_window = is_within_time_window(start, end)
+    except (ValueError, TypeError, AttributeError):
+        return Decision.DENY, Reason.TIME_BLOCK, name
+
+    if not within_window:
         return Decision.DENY, Reason.TIME_BLOCK, name
 
     return Decision.ALLOW, Reason.VALID, name

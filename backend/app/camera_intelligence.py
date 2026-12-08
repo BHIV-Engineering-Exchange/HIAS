@@ -133,6 +133,8 @@ class CameraIntelligenceEvent(BaseModel):
     @field_validator("timestamp")
     @classmethod
     def validate_timestamp_format(cls, v: str) -> str:
+        if not isinstance(v, str) or not v.strip():
+            raise ValueError(f"Invalid ISO-8601 timestamp: '{v}'")
         try:
             datetime.fromisoformat(v.replace("Z", "+00:00"))
         except (ValueError, TypeError):

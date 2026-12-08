@@ -2,8 +2,32 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from typing import Optional
+from urllib.parse import urlsplit, urlunsplit
+
+logger = logging.getLogger(__name__)
+
+
+def _redact_database_url(url: str) -> str:
+    """Redacts userinfo credentials and query parameters from database connection URLs."""
+    if not isinstance(url, str) or not url.strip():
+        return "[UNCONFIGURED]"
+    try:
+        parsed = urlsplit(url.strip())
+        if not parsed.scheme or not parsed.netloc:
+            return "[REDACTED]"
+        host_part = parsed.hostname or ""
+        if parsed.port is not None:
+            host_part = f"{host_part}:{parsed.port}"
+        if parsed.username is not None or parsed.password is not None:
+            netloc = f"***:***@{host_part}" if host_part else "***:***"
+        else:
+            netloc = host_part or "[REDACTED]"
+        return urlunsplit((parsed.scheme, netloc, parsed.path, "", ""))
+    except Exception:
+        return "[REDACTED]"
 
 
 def load_env_file() -> None:
@@ -24,7 +48,7 @@ def load_env_file() -> None:
 try:
     load_env_file()
 except Exception as exc:
-    print(f"Warning: Could not load .env file: {exc}")
+    logger.warning("Could not load .env file (%s)", type(exc).__name__)
 
 
 class Settings:
@@ -64,7 +88,7 @@ class Settings:
             "Storage Service Configuration:\n"
             f"  Service: {self.SERVICE_NAME} ({self.SERVICE_ENV})\n"
             f"  Host: {self.SERVICE_HOST}:{self.SERVICE_PORT}\n"
-            f"  Database: {self.DATABASE_URL}\n"
+            f"  Database: {_redact_database_url(self.DATABASE_URL)}\n"
             f"  Mongo DB: {self.MONGODB_DB_NAME}\n"
             f"  Schema Validation: {'Strict' if self.STRICT_SCHEMA_VALIDATION else 'Lenient'}\n"
             f"  Hash Chain Verification: {self.HASH_CHAIN_VERIFICATION_ENABLED}\n"
