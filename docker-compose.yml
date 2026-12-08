@@ -1,8 +1,8 @@
 services:
   hias-backend:
     build:
-      context: ./backend
-      dockerfile: Dockerfile
+      context: .
+      dockerfile: backend/Dockerfile
     container_name: hias_backend_local
     restart: unless-stopped
     ports:

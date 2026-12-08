@@ -28,8 +28,8 @@ jobs:
           PORT=8000
           DATABASE_URL=sqlite:///./data/hias.db
           COSEC_BASE_URL=http://192.168.1.100
-          COSEC_USERNAME=admin
-          COSEC_PASSWORD=password123
+          COSEC_USERNAME=
+          COSEC_PASSWORD=
           COSEC_POLL_INTERVAL=2.0
           EOF
           cat <<'EOF' > frontend/.env
@@ -75,7 +75,7 @@ jobs:
           docker buildx build --push \
             --tag bhiv/hias-backend:${{ steps.vars.outputs.sha_short }} \
             --tag bhiv/hias-backend:latest \
-            -f backend/Dockerfile backend
+            -f backend/Dockerfile .
 
       - name: Create frontend env files for build
         run: |
@@ -133,8 +133,8 @@ jobs:
           PORT=8000
           DATABASE_URL=sqlite:///./data/hias.db
           COSEC_BASE_URL=http://192.168.1.100
-          COSEC_USERNAME=admin
-          COSEC_PASSWORD=password123
+          COSEC_USERNAME=
+          COSEC_PASSWORD=
           COSEC_POLL_INTERVAL=2.0
           EOF
           fi
