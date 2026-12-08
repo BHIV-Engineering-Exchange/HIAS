@@ -1,4 +1,4 @@
-fastapi
-uvicorn
-sse-starlette
-pydantic
+fastapi==0.115.8
+uvicorn[standard]==0.34.0
+sse-starlette==2.1.0
+pydantic==2.13.3

@@ -161,11 +161,11 @@ class StorageWriter:
                 "trace_id": trace_id,
             }
         except PyMongoError as exc:
-            logger.error("Mongo write error: %s", exc)
-            return {"success": False, "error": str(exc), "trace_id": trace_id}
+            logger.error("Mongo write error for trace_id=%s (%s)", trace_id, type(exc).__name__)
+            return {"success": False, "error": "Storage write failed", "trace_id": trace_id}
         except Exception as exc:
-            logger.error("Unexpected write error: %s", exc)
-            return {"success": False, "error": str(exc), "trace_id": trace_id}
+            logger.error("Unexpected write error for trace_id=%s (%s)", trace_id, type(exc).__name__)
+            return {"success": False, "error": "Unexpected storage write failure", "trace_id": trace_id}
 
     def fetch_by_trace(self, trace_id: str) -> List[dict]:
         return list(events_collection.find({"trace_id": trace_id}).sort("created_at", 1))
@@ -220,8 +220,8 @@ class StorageWriter:
             is_valid, error = self.hash_chain.verify_full_chain(events_dict)
             return {"valid": is_valid, "total_events": len(events), "error": error}
         except Exception as exc:
-            logger.error("Error verifying chain: %s", exc)
-            return {"valid": False, "total_events": 0, "error": str(exc)}
+            logger.error("Error verifying chain (%s)", type(exc).__name__)
+            return {"valid": False, "total_events": 0, "error": "Chain verification failed"}
 
     def get_stats(self) -> Dict:
         try:
@@ -238,11 +238,11 @@ class StorageWriter:
                 "verification_error": integrity.get("error"),
             }
         except Exception as exc:
-            logger.error("Error getting stats: %s", exc)
+            logger.error("Error getting stats (%s)", type(exc).__name__)
             return {
                 "total_events": 0,
                 "total_students": 0,
                 "last_event_timestamp": None,
                 "hash_chain_verified": False,
-                "verification_error": str(exc),
+                "verification_error": "Stats verification failed",
             }

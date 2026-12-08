@@ -126,3 +126,34 @@ class TestEvaluate:
         with patch("app.engine.time.strftime", return_value="12:00"):
             results = [evaluate(db, "S001") for _ in range(50)]
         assert len(set(results)) == 1, "Output must be deterministic"
+
+    @pytest.mark.parametrize("bad_time", ["99:99", "24:00", "7:00", "12:60", "invalid", "", None])
+    def test_is_within_time_window_rejects_invalid_hhmm(self, bad_time):
+        with pytest.raises(ValueError):
+            is_within_time_window(bad_time, "21:00")
+
+    def test_corrupted_settings_fail_closed_without_crash(self, db):
+        bad_settings = {
+            "emergency_mode": False,
+            "access_window_start": "99:99",
+            "access_window_end": "bad",
+        }
+        decision, reason, name = evaluate(db, "S001", bad_settings)
+        assert decision == Decision.DENY
+        assert reason == Reason.TIME_BLOCK
+
+    def test_non_dict_settings_fail_closed(self, db):
+        decision, reason, _ = evaluate(db, "S001", "corrupted")
+        assert decision == Decision.DENY
+        assert reason == Reason.TIME_BLOCK
+
+    def test_blank_and_non_string_identifier_handled_safely(self, db):
+        assert evaluate(db, "   ")[0] == Decision.DENY
+        assert evaluate(db, 12345)[0] == Decision.DENY
+
+    def test_numeric_ref_id_and_card_lookup(self, db):
+        with patch("app.engine.time.strftime", return_value="12:00"):
+            d1, _, _ = evaluate(db, "3280168263")
+            d2, _, _ = evaluate(db, "1001")
+        assert d1 == Decision.ALLOW
+        assert d2 == Decision.ALLOW

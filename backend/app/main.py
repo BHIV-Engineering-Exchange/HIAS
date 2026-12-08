@@ -1,15 +1,29 @@
 import asyncio
-import time
+import logging
 import os
-import httpx
+from pathlib import Path
+import re
+import sys
+import time
 import uuid
 from datetime import datetime
-from typing import List, Optional, Dict, Any
-from fastapi import FastAPI, HTTPException, Request, Depends, status
+from typing import Any, Dict, List, Optional
+
+import httpx
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 from sqlalchemy.sql import func
+
+try:
+    from security.middleware import install_security_middlewares
+except ImportError:  # pragma: no cover - fallback when running inside backend/ cwd
+    _repo_root = str(Path(__file__).resolve().parents[2])
+    if _repo_root not in sys.path:
+        sys.path.insert(0, _repo_root)
+    from security.middleware import install_security_middlewares
 
 from app.schemas import (
     AccessInput, ControllerEvent, Decision, Reason, Direction, Method,
@@ -30,6 +44,9 @@ Base.metadata.create_all(bind=engine)
 
 app = FastAPI(title="HIAS Controller Core", version="0.3.0")
 
+# Error Boundary & Security Middlewares (inner so CORSMiddleware remains outermost)
+install_security_middlewares(app)
+
 # Bulletproof CORS Configuration for Girls Hostel onsite local network & cross-origin SSE
 app.add_middleware(
     CORSMiddleware,
@@ -40,6 +57,80 @@ app.add_middleware(
     allow_headers=["*"],
     expose_headers=["*"],
 )
+
+logger = logging.getLogger(__name__)
+_HHMM_PATTERN = re.compile(r"^[0-9]{2}:[0-9]{2}\Z")
+_ENTRY_TOKENS = frozenset({"in", "entry", "enter", "entrance"})
+_EXIT_TOKENS = frozenset({"out", "exit"})
+
+
+def _is_valid_hhmm(value: Any) -> bool:
+    if not isinstance(value, str) or not _HHMM_PATTERN.fullmatch(value):
+        return False
+    hour, minute = map(int, value.split(":"))
+    return 0 <= hour <= 23 and 0 <= minute <= 59
+
+
+def _safe_parse_timestamp(value: Any) -> datetime:
+    """Parses an ISO-8601 timestamp string safely, falling back to utcnow() on malformed input."""
+    if isinstance(value, datetime):
+        return value
+    if isinstance(value, str) and value.strip():
+        try:
+            return datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        except (ValueError, TypeError):
+            pass
+    return datetime.utcnow()
+
+
+def _infer_direction(device_id: str) -> Direction:
+    tokens = re.findall(r"[a-z]+", device_id.lower())
+    has_entry = any(t in _ENTRY_TOKENS for t in tokens)
+    has_exit = any(t in _EXIT_TOKENS for t in tokens)
+    if has_entry and not has_exit:
+        return Direction.IN
+    return Direction.OUT
+
+
+def _safe_enum(enum_cls, value: Any, default):
+    if value is None:
+        return default
+    try:
+        return enum_cls(value)
+    except ValueError:
+        return default
+
+
+def _commit_with_boundary(db: Session, conflict_detail: str = "Database constraint conflict") -> None:
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail=conflict_detail)
+    except SQLAlchemyError:
+        db.rollback()
+        logger.exception("Database operation failed")
+        raise HTTPException(status_code=500, detail="Database operation failed")
+
+
+def _next_placeholder_card(db: Session, ref_id: int) -> str:
+    candidate = f"328016{ref_id:04d}"
+    offset = 0
+    while db.query(Credential).filter(Credential.card_number == candidate).first():
+        offset += 1
+        candidate = f"328016{ref_id + offset:04d}"
+    return candidate
+
+
+def _safe_storage_timeout() -> float:
+    raw = os.getenv("STORAGE_REQUEST_TIMEOUT", "5.0")
+    try:
+        val = float(raw)
+        if val > 0:
+            return val
+    except (ValueError, TypeError):
+        pass
+    return 5.0
 
 # --- Global State ---
 SSE_CLIENTS: List[asyncio.Queue] = []
@@ -63,12 +154,15 @@ SYNC_WORKER: Optional[SyncWorker] = None
 async def startup_event():
     with next(get_db()) as db:
         seed_db(db)
-        # Load settings from DB if they exist
+        # Load settings from DB if they exist and pass validation
         db_settings = db.query(Setting).all()
         for s in db_settings:
-            if s.key == "emergency_mode":
-                SYSTEM_SETTINGS[s.key] = s.value == "True"
-            else:
+            if s.key in ("emergency_mode", "require_admin_approval"):
+                SYSTEM_SETTINGS[s.key] = str(s.value).strip().lower() == "true"
+            elif s.key in ("access_window_start", "access_window_end"):
+                if _is_valid_hhmm(s.value):
+                    SYSTEM_SETTINGS[s.key] = s.value
+            elif s.key in SYSTEM_SETTINGS:
                 SYSTEM_SETTINGS[s.key] = s.value
 
     # Initialize COSEC Background Worker & Sync Engine
@@ -102,20 +196,22 @@ def process_access_request(
     bypass_cache: bool = False
 ) -> Optional[ControllerEvent]:
     """Core logic for processing access requests from any gate or reader."""
-    # 1. Duplicate Prevention
+    # 1. Duplicate Prevention with expired entry pruning
     if not bypass_cache:
         now = time.monotonic()
+        expired = [k for k, seen in DUPLICATE_CACHE.items() if now - seen >= DUPLICATE_THRESHOLD]
+        for k in expired:
+            del DUPLICATE_CACHE[k]
         dup_key = (user_id, device_id)
         if dup_key in DUPLICATE_CACHE:
-            if now - DUPLICATE_CACHE[dup_key] < DUPLICATE_THRESHOLD:
-                return None
+            return None
         DUPLICATE_CACHE[dup_key] = now
 
     # 2. Enrichment & Deterministic Decision
-    decision, reason, name = evaluate(db, user_id, SYSTEM_SETTINGS)
+    decision, reason, name = evaluate(db, user_id, dict(SYSTEM_SETTINGS))
 
     # 3. Infer Direction from device_id or Gate registry
-    direction = Direction.IN if "in" in device_id.lower() else Direction.OUT
+    direction = _infer_direction(device_id)
     gate = db.query(Gate).filter(Gate.gate_id == device_id).first()
     if gate and gate.direction:
         direction = Direction.IN if gate.direction.upper() == "IN" else Direction.OUT
@@ -149,10 +245,15 @@ def process_access_request(
         decision=event.decision,
         reason=str(event.reason),
         device_id=event.device_id,
-        timestamp=datetime.fromisoformat(event.timestamp)
+        timestamp=_safe_parse_timestamp(event.timestamp)
     )
     db.add(db_event)
-    db.commit()
+    try:
+        db.commit()
+    except SQLAlchemyError:
+        db.rollback()
+        logger.exception("Failed persisting access event trace_id=%s", event.trace_id)
+        raise
 
     return event
 
@@ -233,16 +334,26 @@ async def access_event(payload: AccessInput, db: Session = Depends(get_db)):
 
 
 @app.get("/events")
-async def get_events(limit: int = 10, db: Session = Depends(get_db)):
-    db_events = db.query(Event).order_by(Event.timestamp.desc()).limit(limit).all()
+async def get_events(
+    limit: int = Query(default=10, ge=1, le=1000),
+    offset: int = Query(default=0, ge=0),
+    db: Session = Depends(get_db),
+):
+    db_events = (
+        db.query(Event)
+        .order_by(Event.timestamp.desc())
+        .offset(offset)
+        .limit(limit)
+        .all()
+    )
     return [
         ControllerEvent(
             trace_id=e.trace_id,
             user_id=e.user_id or "UNKNOWN",
             name=e.name or "Unknown User",
-            direction=Direction(e.direction) if e.direction else Direction.IN,
-            method=Method(e.method) if e.method else Method.RFID,
-            decision=Decision(e.decision) if e.decision else Decision.DENY,
+            direction=_safe_enum(Direction, e.direction, Direction.IN),
+            method=_safe_enum(Method, e.method, Method.RFID),
+            decision=_safe_enum(Decision, e.decision, Decision.DENY),
             reason=e.reason or Reason.VALID,
             device_id=e.device_id or "unknown",
             timestamp=e.timestamp.isoformat() if e.timestamp else datetime.now().isoformat()
@@ -283,6 +394,12 @@ async def enroll_user(user: UserEnrollInput, db: Session = Depends(get_db)):
     if db.query(User).filter(User.user_id == user.user_id).first():
         raise HTTPException(status_code=400, detail="User ID already exists")
 
+    if user.ref_user_id is not None and db.query(User).filter(User.ref_user_id == user.ref_user_id).first():
+        raise HTTPException(status_code=409, detail=f"Reference user ID {user.ref_user_id} already exists")
+
+    if user.rfid_card and db.query(Credential).filter(Credential.card_number == user.rfid_card).first():
+        raise HTTPException(status_code=409, detail=f"RFID card {user.rfid_card} is already assigned")
+
     ref_id = user.ref_user_id
     if not ref_id:
         max_ref = db.query(func.max(User.ref_user_id)).scalar() or 1000
@@ -296,7 +413,7 @@ async def enroll_user(user: UserEnrollInput, db: Session = Depends(get_db)):
         department=user.department or "Hostel Resident"
     )
     db.add(db_user)
-    db.commit()
+    _commit_with_boundary(db, "User ID or reference ID conflict")
     return {"status": "success", "user_id": user.user_id}
 
 
@@ -311,7 +428,7 @@ async def enroll_user_one_click(user_in: UserEnrollInput, db: Session = Depends(
     if db.query(User).filter(User.user_id == user_in.user_id).first():
         raise HTTPException(status_code=400, detail="User ID already exists")
 
-    # 2. Duplicate check on RFID Card
+    # 2. Duplicate check on RFID Card & ref_user_id
     if user_in.rfid_card:
         existing_card = db.query(Credential).filter(Credential.card_number == user_in.rfid_card).first()
         if existing_card:
@@ -319,6 +436,9 @@ async def enroll_user_one_click(user_in: UserEnrollInput, db: Session = Depends(
                 status_code=409,
                 detail=f"RFID card {user_in.rfid_card} is already assigned to user {existing_card.user_id}"
             )
+
+    if user_in.ref_user_id is not None and db.query(User).filter(User.ref_user_id == user_in.ref_user_id).first():
+        raise HTTPException(status_code=409, detail=f"Reference user ID {user_in.ref_user_id} already exists")
 
     # 3. Reference ID allocation
     ref_id = user_in.ref_user_id
@@ -336,7 +456,11 @@ async def enroll_user_one_click(user_in: UserEnrollInput, db: Session = Depends(
         active=True
     )
     db.add(new_user)
-    db.flush()
+    try:
+        db.flush()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="User ID or reference ID conflict")
 
     # 5. Create Credentials
     created_creds = []
@@ -362,13 +486,13 @@ async def enroll_user_one_click(user_in: UserEnrollInput, db: Session = Depends(
         db.add(face_cred)
         created_creds.append(face_cred)
 
-    # If no credential given, create default RFID credential placeholder
+    # If no credential given, create unique default RFID credential placeholder
     if not created_creds:
         rfid_cred = Credential(
             credential_id=str(uuid.uuid4()),
             user_id=new_user.user_id,
             type="RFID",
-            card_number=f"328016{ref_id:04d}",
+            card_number=_next_placeholder_card(db, ref_id),
             status="PENDING"
         )
         db.add(rfid_cred)
@@ -386,7 +510,7 @@ async def enroll_user_one_click(user_in: UserEnrollInput, db: Session = Depends(
             )
             db.add(sync_entry)
 
-    db.commit()
+    _commit_with_boundary(db, "Enrollment conflict: duplicate user, reference ID, or RFID card")
 
     # 7. Drive Synchronization
     sync_report = {}
@@ -409,11 +533,15 @@ async def enroll_user_one_click(user_in: UserEnrollInput, db: Session = Depends(
 
 
 @app.get("/users/search")
-async def search_users(q: str = "", db: Session = Depends(get_db)):
-    q_str = f"%{q}%"
+async def search_users(
+    q: str = Query(default="", max_length=100),
+    limit: int = Query(default=20, ge=1, le=100),
+    db: Session = Depends(get_db),
+):
+    q_str = f"%{q.strip()}%"
     db_users = db.query(User).filter(
         (User.user_id.ilike(q_str)) | (User.name.ilike(q_str))
-    ).limit(20).all()
+    ).limit(limit).all()
     return [
         {
             "user_id": u.user_id,
@@ -450,7 +578,7 @@ async def add_user_credential(user_id: str, cred_in: CredentialCreateInput, db: 
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
 
-    if cred_in.type == "RFID" and cred_in.card_number:
+    if cred_in.card_number:
         dup = db.query(Credential).filter(Credential.card_number == cred_in.card_number).first()
         if dup:
             raise HTTPException(status_code=409, detail=f"Card number {cred_in.card_number} already in use")
@@ -474,7 +602,7 @@ async def add_user_credential(user_id: str, cred_in: CredentialCreateInput, db: 
             gate_id=g.gate_id,
             status="PENDING"
         ))
-    db.commit()
+    _commit_with_boundary(db, "Credential conflict")
 
     # Sync
     sync_worker = SyncWorker(get_db)
@@ -533,7 +661,7 @@ async def register_gate(gate_in: GateRegisterInput, db: Session = Depends(get_db
         is_active=gate_in.is_active
     )
     db.add(gate)
-    db.commit()
+    _commit_with_boundary(db, "Gate ID already exists")
     return {"status": "success", "gate_id": gate.gate_id}
 
 
@@ -546,7 +674,7 @@ async def trigger_gate_resync(gate_id: str, db: Session = Depends(get_db)):
     sync_worker = SyncWorker(get_db)
     # Mark all credentials for this gate as PENDING and sync
     db.query(GateSyncStatus).filter(GateSyncStatus.gate_id == gate_id).update({"status": "PENDING"})
-    db.commit()
+    _commit_with_boundary(db, "Gate sync status update conflict")
 
     report = await sync_worker.retry_failed_syncs()
     return {"status": "sync_triggered", "gate_id": gate_id, "report": report}
@@ -608,15 +736,15 @@ async def get_settings():
 async def update_settings(new_settings: SettingsUpdateInput, db: Session = Depends(get_db)):
     global SYSTEM_SETTINGS
     update_data = new_settings.model_dump(exclude_none=True)
-    SYSTEM_SETTINGS.update(update_data)
     for key, value in update_data.items():
         db_setting = db.query(Setting).filter(Setting.key == key).first()
         if db_setting:
             db_setting.value = str(value)
         else:
             db.add(Setting(key=key, value=str(value)))
-    db.commit()
-    return SYSTEM_SETTINGS
+    _commit_with_boundary(db, "Settings update conflict")
+    SYSTEM_SETTINGS.update(update_data)
+    return dict(SYSTEM_SETTINGS)
 
 
 @app.post("/manual/override", response_model=ControllerEvent)
@@ -628,7 +756,7 @@ async def manual_override(payload: ManualOverrideInput, db: Session = Depends(ge
         db_event = db.query(Event).filter(Event.trace_id == event.trace_id).first()
         if db_event:
             db_event.reason = reason_text
-            db.commit()
+            _commit_with_boundary(db, "Manual override update conflict")
         await broadcast_event(event)
     return event
 
@@ -671,8 +799,8 @@ async def process_review_action(data: ReviewAction, db: Session = Depends(get_db
     db_event = db.query(Event).filter(Event.trace_id == event.trace_id).first()
     if db_event:
         db_event.decision = event.decision
-        db_event.reason = event.reason
-        db.commit()
+        db_event.reason = str(event.reason)
+        _commit_with_boundary(db, "Review event update conflict")
     else:
         db_event = Event(
             trace_id=event.trace_id,
@@ -683,10 +811,10 @@ async def process_review_action(data: ReviewAction, db: Session = Depends(get_db
             decision=event.decision,
             reason=str(event.reason),
             device_id=event.device_id,
-            timestamp=datetime.fromisoformat(event.timestamp)
+            timestamp=_safe_parse_timestamp(event.timestamp)
         )
         db.add(db_event)
-        db.commit()
+        _commit_with_boundary(db, "Review event creation conflict")
 
     await broadcast_event(event)
     return {"status": "success", "decision": event.decision}
@@ -743,9 +871,12 @@ async def export_logs_csv(db: Session = Depends(get_db)):
 
 
 @app.get("/alerts")
-async def get_alerts(db: Session = Depends(get_db)):
+async def get_alerts(
+    limit: int = Query(default=20, ge=1, le=200),
+    db: Session = Depends(get_db),
+):
     alerts = []
-    db_events = db.query(Event).order_by(Event.timestamp.desc()).limit(20).all()
+    db_events = db.query(Event).order_by(Event.timestamp.desc()).limit(limit).all()
     for event in db_events:
         if event.decision == Decision.DENY:
             alerts.append({
@@ -777,7 +908,7 @@ async def get_alerts(db: Session = Depends(get_db)):
 @app.post("/alerts/clear")
 async def clear_alerts(db: Session = Depends(get_db)):
     db.query(Event).delete()
-    db.commit()
+    _commit_with_boundary(db, "Failed clearing alerts")
     return {"status": "success"}
 
 
@@ -853,9 +984,7 @@ async def camera_intelligence_event(
     ).rstrip("/")
 
     try:
-        timeout = float(
-            os.getenv("STORAGE_REQUEST_TIMEOUT", "5.0")
-        )
+        timeout = _safe_storage_timeout()
         async with httpx.AsyncClient(timeout=timeout) as client:
             response = await client.post(
                 f"{storage_url}/store-event",
@@ -869,13 +998,13 @@ async def camera_intelligence_event(
                 "trace_id": payload.trace_id,
             },
         )
-    except httpx.RequestError as exc:
+    except httpx.RequestError:
         raise HTTPException(
             status_code=503,
             detail={
                 "error": "Storage Service unavailable",
                 "trace_id": payload.trace_id,
-                "reason": str(exc),
+                "reason": "Upstream storage service unreachable",
             },
         )
 

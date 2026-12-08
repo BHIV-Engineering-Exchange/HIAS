@@ -81,46 +81,45 @@ class StorageClient:
         try:
             response = self.session.post(url, json=storage_event, timeout=self.timeout)
         except requests.exceptions.Timeout as exc:
-            logger.error("Storage service timed out at %s for trace %s: %s", url, trace_id, exc)
+            logger.error("Storage service timed out for trace %s (%s)", trace_id, type(exc).__name__)
             return {
                 "success": False,
                 "status": "TIMEOUT",
-                "reason": f"Storage request timed out after {self.timeout}s: {str(exc)}",
+                "reason": f"Storage request timed out after {self.timeout}s",
                 "trace_id": trace_id,
             }
         except requests.exceptions.RequestException as exc:
-            logger.error("Storage service connection error at %s for trace %s: %s", url, trace_id, exc)
+            logger.error("Storage service connection error for trace %s (%s)", trace_id, type(exc).__name__)
             return {
                 "success": False,
                 "status": "UNREACHABLE",
-                "reason": f"Storage service unreachable at {url}: {str(exc)}",
+                "reason": "Storage service unreachable",
                 "trace_id": trace_id,
             }
 
         # Inspect HTTP response code
         if response.status_code != 200:
             logger.error(
-                "Storage service returned HTTP %s for trace %s: %s",
+                "Storage service returned HTTP %s for trace %s",
                 response.status_code,
                 trace_id,
-                response.text,
             )
             return {
                 "success": False,
                 "status": "HTTP_ERROR",
                 "http_status": response.status_code,
-                "reason": f"Storage service returned HTTP {response.status_code}: {response.text}",
+                "reason": f"Storage service returned HTTP {response.status_code}",
                 "trace_id": trace_id,
             }
 
         try:
             body = response.json()
         except ValueError as exc:
-            logger.error("Invalid JSON response from storage service: %s", exc)
+            logger.error("Invalid JSON response from storage service for trace %s (%s)", trace_id, type(exc).__name__)
             return {
                 "success": False,
                 "status": "INVALID_RESPONSE",
-                "reason": f"Storage service returned invalid JSON: {str(exc)}",
+                "reason": "Storage service returned invalid JSON",
                 "trace_id": trace_id,
             }
 
@@ -183,30 +182,30 @@ class StorageClient:
             response = self.session.get(url, params=params, timeout=self.timeout)
         except requests.exceptions.Timeout as exc:
             logger.error(
-                "Storage service timed out fetching history for student %s: %s",
+                "Storage service timed out fetching history for student %s (%s)",
                 student_id,
-                exc,
+                type(exc).__name__,
             )
             return {
                 "ok": False,
                 "success": False,
                 "status": "TIMEOUT",
-                "error": f"Storage request timed out after {self.timeout}s: {str(exc)}",
+                "error": f"Storage request timed out after {self.timeout}s",
                 "student_id": student_id,
                 "events": [],
                 "total_count": 0,
             }
         except requests.exceptions.RequestException as exc:
             logger.error(
-                "Storage service unreachable when fetching history for student %s: %s",
+                "Storage service unreachable when fetching history for student %s (%s)",
                 student_id,
-                exc,
+                type(exc).__name__,
             )
             return {
                 "ok": False,
                 "success": False,
                 "status": "UNREACHABLE",
-                "error": f"Storage service unreachable at {url}: {str(exc)}",
+                "error": "Storage service unreachable",
                 "student_id": student_id,
                 "events": [],
                 "total_count": 0,
@@ -214,17 +213,16 @@ class StorageClient:
 
         if response.status_code != 200:
             logger.error(
-                "Storage service returned HTTP %s for student %s: %s",
+                "Storage service returned HTTP %s for student %s",
                 response.status_code,
                 student_id,
-                response.text,
             )
             return {
                 "ok": False,
                 "success": False,
                 "status": "HTTP_ERROR",
                 "http_status": response.status_code,
-                "error": f"Storage service returned HTTP {response.status_code}: {response.text}",
+                "error": f"Storage service returned HTTP {response.status_code}",
                 "student_id": student_id,
                 "events": [],
                 "total_count": 0,
@@ -234,15 +232,15 @@ class StorageClient:
             body = response.json()
         except ValueError as exc:
             logger.error(
-                "Invalid JSON from storage service for student %s: %s",
+                "Invalid JSON from storage service for student %s (%s)",
                 student_id,
-                exc,
+                type(exc).__name__,
             )
             return {
                 "ok": False,
                 "success": False,
                 "status": "INVALID_RESPONSE",
-                "error": f"Storage service returned invalid JSON: {str(exc)}",
+                "error": "Storage service returned invalid JSON",
                 "student_id": student_id,
                 "events": [],
                 "total_count": 0,
@@ -250,9 +248,8 @@ class StorageClient:
 
         if not isinstance(body, dict) or "events" not in body or not isinstance(body["events"], list):
             logger.error(
-                "Malformed response payload from storage service for student %s: %s",
+                "Malformed response payload from storage service for student %s",
                 student_id,
-                body,
             )
             return {
                 "ok": False,

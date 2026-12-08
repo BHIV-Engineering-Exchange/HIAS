@@ -3,18 +3,29 @@ import asyncio
 import uuid
 from datetime import datetime
 from typing import Optional, Dict, List, Tuple, Any
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 from app.adapters.cosec import COSECAdapter
 from app.database import get_db
 from app.models import User, Credential, Gate, GateSyncStatus
 from app.schemas import Method, Direction
 
-# Configuration loaded from Environment Variables
+def _safe_poll_interval(raw: str) -> float:
+    try:
+        value = float(raw)
+        if value > 0:
+            return value
+    except (ValueError, TypeError):
+        pass
+    return 2.0
+
+
+# Configuration loaded exclusively from Environment Variables (no hardcoded credentials)
 COSEC_CONFIG = {
     "base_url": os.getenv("COSEC_BASE_URL", "http://192.168.1.100"),
-    "username": os.getenv("COSEC_USERNAME", "admin"),
-    "password": os.getenv("COSEC_PASSWORD", "password123"),
-    "poll_interval": float(os.getenv("COSEC_POLL_INTERVAL", "2.0")),
+    "username": os.getenv("COSEC_USERNAME", "").strip(),
+    "password": os.getenv("COSEC_PASSWORD", "").strip(),
+    "poll_interval": _safe_poll_interval(os.getenv("COSEC_POLL_INTERVAL", "2.0")),
     "worker_enabled": os.getenv("COSEC_WORKER_ENABLED", "true" if not os.getenv("TESTING") else "false").lower() == "true"
 }
 
@@ -76,14 +87,15 @@ class CosecWorker:
     Captures live swipes/face punches and feeds the Deterministic Engine.
     """
 
-    def __init__(self, process_request_fn, broadcast_fn):
+    def __init__(self, process_request_fn, broadcast_fn, db_factory=get_db):
         self.adapter = COSECAdapter(
             COSEC_CONFIG["base_url"],
-            COSEC_CONFIG["username"],
-            COSEC_CONFIG["password"]
+            COSEC_CONFIG.get("username") or os.getenv("COSEC_USERNAME", "").strip(),
+            COSEC_CONFIG.get("password") or os.getenv("COSEC_PASSWORD", "").strip(),
         )
         self.process_request = process_request_fn
         self.broadcast = broadcast_fn
+        self.db_factory = db_factory
         self.last_index = 0
         self.running = False
         self._task = None
@@ -127,7 +139,7 @@ class CosecWorker:
                     method = raw_event.get("method", Method.RFID)
                     device_id = f"cosec_device_{raw_event.get('index', 0)}"
 
-                    with next(get_db()) as db:
+                    with next(self.db_factory()) as db:
                         # Database-driven resolution
                         resolved_user_id, resolved_name, resolved_method = resolve_identity(db, raw_dev_uid)
                         if not resolved_user_id:
@@ -194,10 +206,24 @@ class SyncWorker:
                 return True, None
 
             # Real COSEC hardware push
+            username = (COSEC_CONFIG.get("username") or os.getenv("COSEC_USERNAME", "")).strip()
+            password = (COSEC_CONFIG.get("password") or os.getenv("COSEC_PASSWORD", "")).strip()
+            if not username or not password:
+                err_msg = "COSEC credentials not configured"
+                if sync_rec:
+                    sync_rec.retry_count += 1
+                    sync_rec.status = "RETRYING" if sync_rec.retry_count < 3 else "FAILED"
+                    sync_rec.last_error = err_msg
+                    try:
+                        db.commit()
+                    except SQLAlchemyError:
+                        db.rollback()
+                return False, err_msg
+
             adapter = COSECAdapter(
                 base_url=f"http://{gate.device_ip}:{gate.device_port}",
-                username=COSEC_CONFIG["username"],
-                password=COSEC_CONFIG["password"],
+                username=username,
+                password=password,
                 timeout_seconds=3.0
             )
 
@@ -237,7 +263,10 @@ class SyncWorker:
                     sync_rec.retry_count += 1
                     sync_rec.status = "RETRYING" if sync_rec.retry_count < 3 else "FAILED"
                     sync_rec.last_error = err_msg
-                    db.commit()
+                    try:
+                        db.commit()
+                    except SQLAlchemyError:
+                        db.rollback()
                 return False, err_msg
 
     async def sync_user_to_all_gates(self, user_id: str) -> Dict[str, Any]:

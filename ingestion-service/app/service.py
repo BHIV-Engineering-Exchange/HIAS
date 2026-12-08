@@ -56,6 +56,16 @@ class IngestionService:
                     severity="HIGH",
                 )
 
+            unexpected = sorted(set(payload.keys()) - self._ALLOWED_FIELDS)
+            if unexpected:
+                raw_trace_id = payload.get("trace_id")
+                return self._reject(
+                    code="ERR_INVALID_PAYLOAD",
+                    message=f"Unexpected fields: {', '.join(unexpected)}",
+                    trace_id=raw_trace_id if isinstance(raw_trace_id, str) else None,
+                    context={"unexpected_fields": unexpected},
+                )
+
             cleaned = {key: payload[key] for key in self._ALLOWED_FIELDS if key in payload}
             trace_id = cleaned.get("trace_id")
 
